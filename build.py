@@ -43,7 +43,7 @@ def load_events():
 
 def category(title):
     t = title.lower()
-    if t.startswith("legends"):
+    if t.startswith(("legends", "bwp u18")):
         return "Practice"
     if t.startswith(("fly", "drive")):
         return "Travel"
