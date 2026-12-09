@@ -1,19 +1,21 @@
 #!/usr/bin/env python3
-"""Build the team site and calendar feed from data/schedule.csv.
+"""Build the team site and calendar feed from schedule.csv.
 
-To update the schedule: edit data/schedule.csv, then run
+To update the schedule, edit schedule.csv on GitHub and commit. The
+"Build site" GitHub Action runs this script and commits the regenerated
+index.html and schedule.ics, and Cloudflare then deploys them.
+To build by hand instead, run
     python3 build.py
-which rewrites index.html and schedule.ics. Upload both files (and
-schedule.ics must stay at the same path as index.html).
 
 CSV columns: date (YYYY-MM-DD), title, start (HH:MM, 24h, optional),
-end (HH:MM, optional). Leave start and end blank for all-day events.
-Times are Pacific time.
+end (HH:MM, optional), location (optional). Leave start and end blank
+for all-day events. Times are Pacific time.
 """
 import csv
 import hashlib
 import html
 import pathlib
+import sys
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -21,22 +23,50 @@ TEAM = "Berkeley Water Polo U18"
 PACIFIC = ZoneInfo("America/Los_Angeles")
 HERE = pathlib.Path(__file__).resolve().parent
 UTC = timezone.utc
+SCHEDULE = HERE / "schedule.csv"
+REQUIRED_COLUMNS = ("date", "title", "start", "end")
 
 
 def load_events():
     events = []
-    with open(HERE / "data" / "schedule.csv", newline="", encoding="utf-8") as f:
-        for row in csv.DictReader(f):
-            d = date.fromisoformat(row["date"].strip())
-            title = row["title"].strip()
-            start = (row.get("start") or "").strip()
-            end = (row.get("end") or "").strip()
-            if start:
-                s = datetime.combine(d, datetime.strptime(start, "%H:%M").time(), PACIFIC)
-                e = datetime.combine(d, datetime.strptime(end, "%H:%M").time(), PACIFIC)
-                events.append({"date": d, "title": title, "start": s, "end": e, "allday": False})
-            else:
-                events.append({"date": d, "title": title, "start": None, "end": None, "allday": True})
+    errors = []
+    # utf-8-sig tolerates the byte-order mark that Excel adds to CSV files.
+    with open(SCHEDULE, newline="", encoding="utf-8-sig") as f:
+        reader = csv.DictReader(f)
+        columns = [c.strip().lower() for c in (reader.fieldnames or [])]
+        missing = [c for c in REQUIRED_COLUMNS if c not in columns]
+        if missing:
+            sys.exit(f"{SCHEDULE.name}: missing column(s): {', '.join(missing)}")
+        reader.fieldnames = columns
+        for line, raw in enumerate(reader, start=2):
+            row = {k: (v or "").strip() for k, v in raw.items() if k}
+            if not any(row.values()):
+                continue  # skip blank lines
+            try:
+                d = date.fromisoformat(row["date"])
+                title = row["title"]
+                if not title:
+                    raise ValueError("title is empty")
+                start, end = row["start"], row["end"]
+                location = row.get("location", "")
+                if start or end:
+                    if not (start and end):
+                        raise ValueError("give both start and end, or neither for an all-day event")
+                    s = datetime.combine(d, datetime.strptime(start, "%H:%M").time(), PACIFIC)
+                    e = datetime.combine(d, datetime.strptime(end, "%H:%M").time(), PACIFIC)
+                    if e <= s:
+                        raise ValueError("end must be after start")
+                    events.append({"date": d, "title": title, "location": location,
+                                   "start": s, "end": e, "allday": False})
+                else:
+                    events.append({"date": d, "title": title, "location": location,
+                                   "start": None, "end": None, "allday": True})
+            except ValueError as exc:
+                errors.append(f"{SCHEDULE.name} line {line}: {exc}")
+    if errors:
+        sys.exit("\n".join(errors))
+    if not events:
+        sys.exit(f"{SCHEDULE.name}: no events found")
     events.sort(key=lambda ev: (ev["date"], ev["start"] or datetime.min.replace(tzinfo=PACIFIC)))
     return events
 
@@ -97,6 +127,8 @@ def build_ics(events):
             lines.append("DTSTART:" + ev["start"].astimezone(UTC).strftime("%Y%m%dT%H%M%SZ"))
             lines.append("DTEND:" + ev["end"].astimezone(UTC).strftime("%Y%m%dT%H%M%SZ"))
         lines.append("SUMMARY:" + ics_escape(ev["title"]))
+        if ev["location"]:
+            lines.append("LOCATION:" + ics_escape(ev["location"]))
         lines.append("CATEGORIES:" + category(ev["title"]))
         lines.append("END:VEVENT")
     lines.append("END:VCALENDAR")
@@ -120,11 +152,12 @@ def build_html(events):
         items = []
         for ev in evs:
             cat = category(ev["title"]).lower()
+            where = f' <small>at {html.escape(ev["location"])}</small>' if ev["location"] else ""
             items.append(
                 f'<li class="{cat}">'
                 f'<span class="when">{ev["date"]:%a %b} {ev["date"].day}</span>'
                 f'<span class="time">{html.escape(time_label(ev))}</span>'
-                f'<span class="what">{html.escape(ev["title"])}</span>'
+                f'<span class="what">{html.escape(ev["title"])}{where}</span>'
                 f'<span class="tag">{category(ev["title"])}</span>'
                 f"</li>"
             )
